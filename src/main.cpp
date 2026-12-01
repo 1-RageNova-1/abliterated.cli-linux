@@ -21,10 +21,13 @@
 
 static GLFWwindow* g_window = nullptr;
 static bool g_running = true;
-static float g_alpha = 0.0f;
-static bool g_fading_in = true;
+static float g_alpha = 1.0f;
+static bool g_fading_in = false;
+static bool g_wayland = false;
 
 static void glfw_error_callback(int error, const char* description) {
+    // Wayland doesn't support window position / opacity — ignore those
+    if (error == 65548) return;
     fprintf(stderr, "GLFW Error %d: %s\n", error, description);
 }
 
@@ -34,8 +37,26 @@ static void key_callback(GLFWwindow* window, int key, int scancode, int action, 
     ImGui_ImplGlfw_KeyCallback(window, key, scancode, action, mods);
 }
 
+static ImFont* try_font(ImGuiIO& io, const char* path, float size) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return nullptr;
+    fclose(f);
+    return io.Fonts->AddFontFromFileTTF(path, size);
+}
+
 int main(int argc, char** argv) {
     (void)argc; (void)argv;
+
+    // Prefer X11 if available (more reliable for borderless + opacity)
+    // User can force Wayland with GLFW_PLATFORM=wayland
+    if (!getenv("GLFW_PLATFORM") && !getenv("WAYLAND_DISPLAY")) {
+        // leave default
+    } else if (getenv("WAYLAND_DISPLAY") && !getenv("DISPLAY")) {
+        g_wayland = true;
+    } else if (getenv("WAYLAND_DISPLAY")) {
+        // hybrid session: try X11 first
+        setenv("GDK_BACKEND", "x11", 0);
+    }
 
     glfwSetErrorCallback(glfw_error_callback);
     if (!glfwInit()) {
@@ -43,11 +64,19 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    const char* platform = glfwGetPlatform() == GLFW_PLATFORM_WAYLAND ? "wayland" : "other";
+    g_wayland = (glfwGetPlatform() == GLFW_PLATFORM_WAYLAND);
+    if (g_wayland) {
+        fprintf(stderr, "Running on Wayland — window opacity/position limited\n");
+    }
+
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
     glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
-    glfwWindowHint(GLFW_TRANSPARENT_FRAMEBUFFER, GLFW_TRUE);
+    if (!g_wayland) {
+        glfwWindowHint(GLFW_TRANSPARENT_FRAMEBUFFER, GLFW_TRUE);
+    }
     glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
 
     const int kW = 420;
@@ -60,12 +89,14 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    GLFWmonitor* mon = glfwGetPrimaryMonitor();
-    if (mon) {
-        const GLFWvidmode* mode = glfwGetVideoMode(mon);
-        int mx, my;
-        glfwGetMonitorPos(mon, &mx, &my);
-        glfwSetWindowPos(g_window, mx + (mode->width - kW) / 2, my + (mode->height - kH) / 2);
+    if (!g_wayland) {
+        GLFWmonitor* mon = glfwGetPrimaryMonitor();
+        if (mon) {
+            const GLFWvidmode* mode = glfwGetVideoMode(mon);
+            int mx = 0, my = 0;
+            glfwGetMonitorPos(mon, &mx, &my);
+            glfwSetWindowPos(g_window, mx + (mode->width - kW) / 2, my + (mode->height - kH) / 2);
+        }
     }
 
     glfwMakeContextCurrent(g_window);
@@ -78,13 +109,47 @@ int main(int argc, char** argv) {
     io.IniFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
 
-    ImFont* body = io.Fonts->AddFontFromFileTTF("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 15.0f);
-    if (!body) body = io.Fonts->AddFontFromFileTTF("/usr/share/fonts/TTF/DejaVuSans.ttf", 15.0f);
+    // CachyOS / Arch font paths (Noto + DejaVu + Liberation)
+    const char* body_candidates[] = {
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/TTF/NotoSans-Regular.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/cantarell/Cantarell-Regular.otf",
+        "/usr/share/fonts/TTF/FreeSans.ttf",
+        nullptr
+    };
+    const char* mono_candidates[] = {
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/TTF/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/TTF/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/TTF/FreeMono.ttf",
+        nullptr
+    };
+
+    ImFont* body = nullptr;
+    for (int i = 0; body_candidates[i]; ++i) {
+        body = try_font(io, body_candidates[i], 15.0f);
+        if (body) break;
+    }
     if (!body) body = io.Fonts->AddFontDefault();
 
-    ImFont* mono = io.Fonts->AddFontFromFileTTF("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 13.0f);
-    if (!mono) mono = io.Fonts->AddFontFromFileTTF("/usr/share/fonts/TTF/DejaVuSansMono.ttf", 13.0f);
+    ImFont* mono = nullptr;
+    for (int i = 0; mono_candidates[i]; ++i) {
+        mono = try_font(io, mono_candidates[i], 13.0f);
+        if (mono) break;
+    }
     if (!mono) mono = body;
+
+    // Build atlas once fonts are registered
+    unsigned char* pixels = nullptr;
+    int tw = 0, th = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &tw, &th);
 
     ui::SetFonts(body, mono, mono, body);
 
@@ -143,7 +208,7 @@ int main(int argc, char** argv) {
         float dt = std::chrono::duration<float>(now - last).count();
         last = now;
 
-        if (g_fading_in) {
+        if (!g_wayland && g_fading_in) {
             g_alpha += dt * 3.0f;
             if (g_alpha >= 1.0f) { g_alpha = 1.0f; g_fading_in = false; }
             glfwSetWindowOpacity(g_window, g_alpha);
@@ -171,7 +236,7 @@ int main(int argc, char** argv) {
         int display_w, display_h;
         glfwGetFramebufferSize(g_window, &display_w, &display_h);
         glViewport(0, 0, display_w, display_h);
-        glClearColor(0.04f, 0.04f, 0.05f, g_alpha);
+        glClearColor(0.04f, 0.04f, 0.05f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
         glfwSwapBuffers(g_window);
